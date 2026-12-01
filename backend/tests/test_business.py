@@ -295,3 +295,157 @@ def test_high_risk_contract_assessment():
     assert r["overall_risk"] == "高风险", f"应为高风险, 实际: {r['overall_risk']}"
     assert r["high_count"] >= 3
     assert r["risk_score"] >= 9
+
+# ============================================================
+# 测试 17：登记扫描报告即派发风险待办，确认扫描不丢待办
+# ============================================================
+R001_R008_R020 = (
+    "违约金超过合同总额百分之五十。"
+    "甲方有权随时单方解除合同。"
+    "合同同时约定违约金和定金。"
+)
+
+
+def _scan_report(contract_name, clause=R001_R008_R020):
+    from app.services.clause_scanner import ClauseScannerService
+    entry, missing = ClauseScannerService().create_entry({
+        "被扫合同": contract_name, "扫描范围": "全部条款", "扫描结果": clause,
+    })
+    assert entry is not None, f"登记扫描报告失败: {missing}"
+    return entry
+
+
+def _risks_for(scan_id):
+    from app.services.risk_entry import RiskEntryService
+    return RiskEntryService().query_by_scan(scan_id)
+
+
+def test_scan_registration_dispatches_risk_todos():
+    from app.services.scan_evidence import receipt_code
+
+    entry = _scan_report("登记派发合同")
+    risks = _risks_for(entry["id"])
+    assert sorted(r["_rule_id"] for r in risks) == ["R001", "R008", "R020"]
+    assert {r["接收回执"] for r in risks} == {
+        receipt_code(entry["id"], rule) for rule in ("R001", "R008", "R020")
+    }
+    assert all(r["接收回执"] for r in risks), "每条风险待办都要有可核对的风险接收回执"
+    assert entry["_dispatch"]["complete"] is True
+
+
+def test_confirm_scan_does_not_treat_pending_dispatch_as_success():
+    entry = _scan_report("确认扫描合同")
+    from app.services.clause_scanner import ClauseScannerService
+    confirmed, message = ClauseScannerService().run_action(entry["id"], "确认扫描")
+    assert confirmed is not None, message
+    assert confirmed["status"] == "已确认"
+    assert len(_risks_for(entry["id"])) == 3
+
+
+def test_confirm_scan_requires_receipts_for_every_hit():
+    entry = _scan_report("收件异常合同")
+    from app.store import store
+
+    # 模拟收件异常：R008 的待办还在，但回执指向了别的扫描，无法凭本报告核对
+    with store.edit("risk_entry"):
+        row = next(r for r in store.rows("risk_entry")
+                   if r.get("_scan_id") == entry["id"] and r["_rule_id"] == "R008")
+        row["_receipt"] = "RCV-S9999-R008"
+
+    from app.services.clause_scanner import ClauseScannerService
+    scanner = ClauseScannerService()
+    confirmed, message = scanner.run_action(entry["id"], "确认扫描")
+    assert confirmed is None
+    assert "R008" in message and "收件异常" in message
+
+
+def test_recovery_completes_missing_hit_without_reduplicating():
+    entry = _scan_report("恢复登记合同")
+    scan_id = entry["id"]
+    from app.services.clause_scanner import ClauseScannerService
+    from app.services.risk_entry import RiskEntryService
+    from app.store import store
+
+    with store.edit("risk_entry"):
+        rows = store.rows("risk_entry")
+        rows[:] = [r for r in rows if not (r.get("_scan_id") == scan_id and r["_rule_id"] == "R008")]
+
+    # 同事已从风险记录列表登记了 R001
+    risk_svc = RiskEntryService()
+    r001 = next(r for r in risk_svc.query_by_scan(scan_id) if r["_rule_id"] == "R001")
+    assert risk_svc.run_action(r001["id"], "登记风险")[0] is not None
+
+    scanner = ClauseScannerService()
+    confirmed, message = scanner.run_action(scan_id, "确认扫描")
+    assert confirmed is not None, message
+
+    risks = risk_svc.query_by_scan(scan_id)
+    assert sorted(r["_rule_id"] for r in risks) == ["R001", "R008", "R020"]
+    assert len({r["接收回执"] for r in risks}) == 3
+    r001_after = next(r for r in risks if r["_rule_id"] == "R001")
+    assert r001_after["status"] == "已确认", "已收到的命中不能被重新派发覆盖"
+
+    # 重试原单：不新增风险，也不重复生成建议
+    risk_before, repl_before = len(risks), len(store.rows("replacement"))
+    scanner.run_action(scan_id, "确认扫描")
+    assert len(risk_svc.query_by_scan(scan_id)) == risk_before
+    assert len(store.rows("replacement")) == repl_before
+
+
+def test_registered_risk_suggestion_keeps_scan_evidence():
+    entry = _scan_report("建议关联合同")
+    scan_id = entry["id"]
+    from app.services.risk_entry import RiskEntryService
+    from app.store import store
+
+    risk_svc = RiskEntryService()
+    r008 = next(r for r in risk_svc.query_by_scan(scan_id) if r["_rule_id"] == "R008")
+    assert risk_svc.run_action(r008["id"], "登记风险")[0] is not None
+
+    suggestions = [r for r in store.rows("replacement") if r.get("_risk_id") == r008["id"]]
+    assert len(suggestions) == 1
+    suggestion = suggestions[0]
+    assert suggestion["_scan_id"] == scan_id
+    assert suggestion["_scan_code"] == entry["登记编号"]
+    assert suggestion["_receipt"] == r008["接收回执"]
+    assert suggestion["_evidence_fingerprint"] == entry["_evidence"]["fingerprint"]
+
+
+def test_risk_registration_rejects_stale_receipt():
+    entry = _scan_report("回执核对合同")
+    from app.services.risk_entry import RiskEntryService
+    from app.store import store
+
+    risk_svc = RiskEntryService()
+    r = risk_svc.query_by_scan(entry["id"])[0]
+    with store.edit("risk_entry"):
+        row = store.find("risk_entry", r["id"])
+        row["_evidence_fingerprint"] = "deadbeefdeadbeef"
+    updated, message = risk_svc.run_action(r["id"], "登记风险")
+    assert updated is None
+    assert "证据指纹" in message
+
+
+def test_legacy_report_without_evidence_is_preserved():
+    from app.services.clause_scanner import ClauseScannerService
+    from app.store import store
+
+    before = dict(store.find("clause_scanner", 1))
+    scanner = ClauseScannerService()
+    confirmed, message = scanner.run_action(1, "确认扫描")
+    assert confirmed is None
+    assert "命中明细" in message
+    after = store.find("clause_scanner", 1)
+    assert after["status"] == before["status"]
+    assert after["扫描结果"] == before["扫描结果"]
+
+
+def test_no_hit_report_confirms_normally():
+    from app.services.clause_scanner import ClauseScannerService
+
+    entry = _scan_report("无命中合同", "本合同由甲乙双方自愿签订。")
+    assert entry["_dispatch"]["complete"] is True
+    assert _risks_for(entry["id"]) == []
+    confirmed, message = ClauseScannerService().run_action(entry["id"], "确认扫描")
+    assert confirmed is not None, message
+    assert confirmed["status"] == "已确认"

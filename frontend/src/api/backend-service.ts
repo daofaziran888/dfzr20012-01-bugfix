@@ -31,7 +31,7 @@ export async function createEntry(
     method: 'POST',
     body: JSON.stringify({ values }),
   })
-  return await response.json()
+  return await readActionResult(response, '登记失败')
 }
 
 export async function runAction(
@@ -43,7 +43,21 @@ export async function runAction(
     method: 'POST',
     body: JSON.stringify({ action }),
   })
-  return await response.json()
+  return await readActionResult(response, '操作失败')
+}
+
+/** 业务拒绝时后端带 detail 返回，优先把它当作可读原因显示。 */
+async function readActionResult(response: Response, fallback: string): Promise<ActionResult> {
+  let payload: ActionResult & { detail?: unknown } = { ok: false, message: fallback }
+  try {
+    payload = await response.json()
+  } catch {
+    return { ok: false, message: `${fallback}：接口返回 ${response.status}` }
+  }
+  if (!response.ok && typeof payload?.detail === 'string' && payload.detail) {
+    return { ok: false, message: payload.detail }
+  }
+  return { ok: Boolean(payload?.ok), message: payload?.message || fallback }
 }
 
 export async function downloadEntries(
